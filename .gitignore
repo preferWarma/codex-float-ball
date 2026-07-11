@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Xcode
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Local build intermediates and packaged applications
+work/
+outputs/
+*.app/
+*.dSYM/
+
+# Compiler artifacts
+*.o
+*.pcm
+*.dia
+
+# Editor temporary files
+*.swp
+*.swo
+*~
