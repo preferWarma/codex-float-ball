@@ -19,6 +19,8 @@ static CGFloat RectArea(NSRect rect) {
 @interface QuotaSnapshot : NSObject
 @property NSInteger fivePercent;
 @property NSInteger weeklyPercent;
+@property BOOL fiveAvailable;
+@property BOOL weeklyAvailable;
 @property NSDate *fiveReset;
 @property NSDate *weeklyReset;
 @property NSDate *updatedAt;
@@ -42,6 +44,8 @@ static CGFloat RectArea(NSRect rect) {
         _defaults = NSUserDefaults.standardUserDefaults;
         _snapshot = [QuotaSnapshot new];
         _snapshot.demo = YES;
+        _snapshot.fiveAvailable = YES;
+        _snapshot.weeklyAvailable = YES;
         _snapshot.updatedAt = NSDate.date;
         if ([_defaults boolForKey:@"demo.initialized"]) {
             _snapshot.fivePercent = [_defaults integerForKey:@"demo.fiveHourPercent"];
@@ -69,6 +73,8 @@ static CGFloat RectArea(NSRect rect) {
 
 - (void)updateFivePercent:(NSInteger)five weeklyPercent:(NSInteger)weekly
           fiveResetAfter:(NSTimeInterval)fiveAfter weeklyResetAfter:(NSTimeInterval)weeklyAfter {
+    _snapshot.fiveAvailable = YES;
+    _snapshot.weeklyAvailable = YES;
     _snapshot.fivePercent = MIN(100, MAX(0, five));
     _snapshot.weeklyPercent = MIN(100, MAX(0, weekly));
     _snapshot.fiveReset = [NSDate dateWithTimeIntervalSinceNow:MAX(0, fiveAfter)];
@@ -107,24 +113,63 @@ static CGFloat RectArea(NSRect rect) {
 }
 
 - (NSString *)codexExecutablePath {
-    NSArray<NSString *> *candidates = @[
-        @"/Applications/Codex.app/Contents/Resources/codex",
-        @"/opt/homebrew/bin/codex",
-        @"/usr/local/bin/codex"
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
+
+    // Prefer the currently running/Launch Services registered OpenAI desktop app.
+    // Recent builds can be installed as either Codex.app or ChatGPT.app while
+    // retaining the com.openai.codex bundle identifier.
+    for (NSRunningApplication *application in NSWorkspace.sharedWorkspace.runningApplications) {
+        if ([application.bundleIdentifier isEqualToString:@"com.openai.codex"] && application.bundleURL.path.length)
+            [candidates addObject:[application.bundleURL.path stringByAppendingPathComponent:@"Contents/Resources/codex"]];
+    }
+    NSURL *registeredApp = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.openai.codex"];
+    if (registeredApp.path.length)
+        [candidates addObject:[registeredApp.path stringByAppendingPathComponent:@"Contents/Resources/codex"]];
+
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *appPaths = @[
+        @"/Applications/Codex.app", @"/Applications/ChatGPT.app",
+        [home stringByAppendingPathComponent:@"Applications/Codex.app"],
+        [home stringByAppendingPathComponent:@"Applications/ChatGPT.app"]
     ];
+    for (NSString *appPath in appPaths)
+        [candidates addObject:[appPath stringByAppendingPathComponent:@"Contents/Resources/codex"]];
+
+    NSString *lastKnown = [NSUserDefaults.standardUserDefaults stringForKey:@"codex.executable.lastKnown"];
+    if (lastKnown.length) [candidates addObject:lastKnown];
+    NSString *override = NSProcessInfo.processInfo.environment[@"CODEX_EXECUTABLE"];
+    if (override.length) [candidates addObject:[override stringByExpandingTildeInPath]];
+    [candidates addObjectsFromArray:@[
+        @"/opt/homebrew/bin/codex", @"/usr/local/bin/codex",
+        [home stringByAppendingPathComponent:@".local/bin/codex"],
+        [home stringByAppendingPathComponent:@".npm-global/bin/codex"]
+    ]];
+    for (NSString *directory in [NSProcessInfo.processInfo.environment[@"PATH"] componentsSeparatedByString:@":"]) {
+        if (directory.length) [candidates addObject:[directory stringByAppendingPathComponent:@"codex"]];
+    }
+
     for (NSString *path in candidates) {
-        if ([NSFileManager.defaultManager isExecutableFileAtPath:path]) return path;
+        NSString *resolved = path.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+        if ([fileManager isExecutableFileAtPath:resolved]) {
+            [NSUserDefaults.standardUserDefaults setObject:resolved forKey:@"codex.executable.lastKnown"];
+            return resolved;
+        }
     }
     return nil;
 }
 
 - (void)start {
     if (_task.running) return;
+    _stopping = NO;
     [_restartTimer invalidate]; _restartTimer = nil;
     NSString *executable = [self codexExecutablePath];
-    if (!executable) { [self reportStatus:@"未找到 Codex CLI"]; return; }
+    if (!executable) {
+        [self reportStatus:@"未找到 Codex，正在重试"];
+        [self scheduleRestart];
+        return;
+    }
 
-    _stopping = NO;
     _initialized = NO;
     _nextRequestID = 10;
     [_readBuffer setLength:0];
@@ -158,7 +203,7 @@ static CGFloat RectArea(NSRect rect) {
         @"id": @1,
         @"method": @"initialize",
         @"params": @{
-            @"clientInfo": @{@"name": @"codex-quota-ball", @"title": @"Codex 额度悬浮球", @"version": @"1.1.0"},
+            @"clientInfo": @{@"name": @"codex-quota-ball", @"title": @"Codex 额度悬浮球", @"version": @"1.2.4"},
             @"capabilities": @{@"experimentalApi": @YES}
         }
     }];
@@ -235,17 +280,33 @@ static CGFloat RectArea(NSRect rect) {
     if (![value isKindOfClass:NSDictionary.class]) return nil;
     NSDictionary *primary = [value[@"primary"] isKindOfClass:NSDictionary.class] ? value[@"primary"] : nil;
     NSDictionary *secondary = [value[@"secondary"] isKindOfClass:NSDictionary.class] ? value[@"secondary"] : nil;
-    if (!primary || !secondary) return nil;
-    NSDictionary *five = primary, *week = secondary;
-    NSInteger primaryMinutes = [primary[@"windowDurationMins"] integerValue];
-    NSInteger secondaryMinutes = [secondary[@"windowDurationMins"] integerValue];
-    if (primaryMinutes > secondaryMinutes && secondaryMinutes > 0) { five = secondary; week = primary; }
+    if (!primary && !secondary) return nil;
+
+    NSDictionary *five = nil, *week = nil;
+    for (NSDictionary *window in @[primary ?: @{}, secondary ?: @{}]) {
+        if (window.count == 0) continue;
+        NSInteger minutes = [window[@"windowDurationMins"] integerValue];
+        if (minutes >= 24 * 60) week = window;
+        else if (minutes > 0) five = window;
+    }
+    // Keep compatibility with older responses that omitted windowDurationMins.
+    if (!five && !week && primary && secondary) { five = primary; week = secondary; }
+    else if (!five && !week && primary) five = primary;
 
     QuotaSnapshot *snapshot = [QuotaSnapshot new];
-    snapshot.fivePercent = MIN(100, MAX(0, 100 - [five[@"usedPercent"] integerValue]));
-    snapshot.weeklyPercent = MIN(100, MAX(0, 100 - [week[@"usedPercent"] integerValue]));
-    snapshot.fiveReset = [self dateFromUnixValue:five[@"resetsAt"]];
-    snapshot.weeklyReset = [self dateFromUnixValue:week[@"resetsAt"]];
+    id fiveUsed = five[@"usedPercent"];
+    id weekUsed = week[@"usedPercent"];
+    snapshot.fiveAvailable = [fiveUsed respondsToSelector:@selector(integerValue)];
+    snapshot.weeklyAvailable = [weekUsed respondsToSelector:@selector(integerValue)];
+    if (snapshot.fiveAvailable) {
+        snapshot.fivePercent = MIN(100, MAX(0, 100 - [fiveUsed integerValue]));
+        snapshot.fiveReset = [self dateFromUnixValue:five[@"resetsAt"]];
+    }
+    if (snapshot.weeklyAvailable) {
+        snapshot.weeklyPercent = MIN(100, MAX(0, 100 - [weekUsed integerValue]));
+        snapshot.weeklyReset = [self dateFromUnixValue:week[@"resetsAt"]];
+    }
+    if (!snapshot.fiveAvailable && !snapshot.weeklyAvailable) return nil;
     snapshot.updatedAt = NSDate.date;
     snapshot.demo = NO;
     return snapshot;
@@ -304,8 +365,8 @@ static CGFloat RectArea(NSRect rect) {
 @property(copy) void (^onRefresh)(void);
 @property(copy) void (^onMinimizeToMenuBar)(void);
 @property(copy) void (^onQuit)(void);
-@property BOOL useRealData;
-@property BOOL codexConnected;
+@property(nonatomic) BOOL useRealData;
+@property(nonatomic) BOOL codexConnected;
 @end
 
 @implementation BallView {
@@ -317,6 +378,8 @@ static CGFloat RectArea(NSRect rect) {
 
 - (void)setSnapshot:(QuotaSnapshot *)snapshot { _snapshot = snapshot; self.needsDisplay = YES; }
 - (void)setPinned:(BOOL)pinned { _pinned = pinned; self.needsDisplay = YES; }
+- (void)setUseRealData:(BOOL)useRealData { _useRealData = useRealData; self.needsDisplay = YES; }
+- (void)setCodexConnected:(BOOL)codexConnected { _codexConnected = codexConnected; self.needsDisplay = YES; }
 
 - (void)updateTrackingAreas {
     if (_tracking) [self removeTrackingArea:_tracking];
@@ -417,18 +480,25 @@ static CGFloat RectArea(NSRect rect) {
     [Color(0x151820, .98) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 3.5, 3.5)] fill];
     NSPoint center = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
-    [self drawRingAt:center radius:36.2 width:4.2 track:Color(0x2C3140, 1) color:Color(0x7478FF, 1) progress:_snapshot.weeklyPercent / 100.0];
-    [self drawRingAt:center radius:27.8 width:4.0 track:Color(0x263A34, 1) color:Color(0x4DDE9A, 1) progress:_snapshot.fivePercent / 100.0];
+    [self drawRingAt:center radius:36.2 width:4.2 track:Color(0x2C3140, 1) color:Color(0x7478FF, 1)
+              progress:_snapshot.weeklyAvailable ? _snapshot.weeklyPercent / 100.0 : 0];
+    [self drawRingAt:center radius:27.8 width:4.0 track:Color(0x263A34, 1) color:Color(0x4DDE9A, 1)
+              progress:_snapshot.fiveAvailable ? _snapshot.fivePercent / 100.0 : 0];
     NSMutableParagraphStyle *centered = [NSMutableParagraphStyle new];
     centered.alignment = NSTextAlignmentCenter;
-    NSString *percent = [NSString stringWithFormat:@"%ld%%", (long)_snapshot.fivePercent];
+    BOOL offline = _useRealData && !_codexConnected;
+    BOOL showWeekly = !_snapshot.fiveAvailable && _snapshot.weeklyAvailable;
+    BOOL displayAvailable = _snapshot.fiveAvailable || showWeekly;
+    NSInteger displayPercent = showWeekly ? _snapshot.weeklyPercent : _snapshot.fivePercent;
+    NSString *percent = displayAvailable ? [NSString stringWithFormat:@"%ld%%", (long)displayPercent] : (offline ? @"!" : @"—");
     [percent drawInRect:NSMakeRect(13, 39, self.bounds.size.width - 26, 23) withAttributes:@{
         NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:18 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: Color(0xF5F7FB, 1), NSParagraphStyleAttributeName: centered
+        NSForegroundColorAttributeName: offline ? Color(0xFF667A, 1) : Color(0xF5F7FB, 1), NSParagraphStyleAttributeName: centered
     }];
-    [@"5H" drawInRect:NSMakeRect(20, 28, self.bounds.size.width - 40, 13) withAttributes:@{
+    NSString *caption = offline ? @"离线" : (showWeekly ? @"7D" : @"5H");
+    [caption drawInRect:NSMakeRect(20, 28, self.bounds.size.width - 40, 13) withAttributes:@{
         NSFontAttributeName: [NSFont systemFontOfSize:9 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: Color(0xAEB5C4, 1), NSParagraphStyleAttributeName: centered
+        NSForegroundColorAttributeName: offline ? Color(0xFF667A, 1) : Color(0xAEB5C4, 1), NSParagraphStyleAttributeName: centered
     }];
     if (_pinned) {
         [Color(0x4DDE9A, 1) setFill];
@@ -442,6 +512,9 @@ static CGFloat RectArea(NSRect rect) {
 @property(nonatomic) QuotaSnapshot *snapshot;
 @property(nonatomic) NSDate *refreshedAt;
 @property(nonatomic,copy) NSString *sourceText;
+@property(nonatomic) BOOL useRealData;
+@property(nonatomic) BOOL codexConnected;
+@property(nonatomic) BOOL statusIsError;
 @end
 
 @implementation DetailView {
@@ -450,6 +523,9 @@ static CGFloat RectArea(NSRect rect) {
 - (void)setSnapshot:(QuotaSnapshot *)snapshot { _snapshot = snapshot; self.needsDisplay = YES; }
 - (void)setRefreshedAt:(NSDate *)date { _refreshedAt = date; self.needsDisplay = YES; }
 - (void)setSourceText:(NSString *)sourceText { _sourceText = [sourceText copy]; self.needsDisplay = YES; }
+- (void)setUseRealData:(BOOL)useRealData { _useRealData = useRealData; self.needsDisplay = YES; }
+- (void)setCodexConnected:(BOOL)codexConnected { _codexConnected = codexConnected; self.needsDisplay = YES; }
+- (void)setStatusIsError:(BOOL)statusIsError { _statusIsError = statusIsError; self.needsDisplay = YES; }
 - (void)updateTrackingAreas {
     if (_tracking) [self removeTrackingArea:_tracking];
     _tracking = [[NSTrackingArea alloc] initWithRect:self.bounds options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil];
@@ -477,10 +553,11 @@ static CGFloat RectArea(NSRect rect) {
     return [NSString stringWithFormat:@"%ld小时%ld分后", (long)(minutes / 60), (long)(minutes % 60)];
 }
 
-- (void)drawRow:(NSString *)label percent:(NSInteger)percent countdown:(NSString *)countdown y:(CGFloat)y {
+- (void)drawRow:(NSString *)label available:(BOOL)available percent:(NSInteger)percent countdown:(NSString *)countdown y:(CGFloat)y {
     [self drawText:label rect:NSMakeRect(16, y, 57, 17) size:11.5 weight:NSFontWeightRegular color:Color(0xB8BFCD,1) alignment:NSTextAlignmentLeft monospaced:NO];
-    [self drawText:[NSString stringWithFormat:@"%ld%%",(long)percent] rect:NSMakeRect(76,y,42,17) size:11.5 weight:NSFontWeightSemibold color:Color(0xF0F3F8,1) alignment:NSTextAlignmentLeft monospaced:YES];
-    [self drawText:countdown rect:NSMakeRect(124,y,112,17) size:11 weight:NSFontWeightRegular color:Color(0xA8B0C0,1) alignment:NSTextAlignmentRight monospaced:NO];
+    NSString *percentText = available ? [NSString stringWithFormat:@"%ld%%",(long)percent] : @"—";
+    [self drawText:percentText rect:NSMakeRect(76,y,42,17) size:11.5 weight:NSFontWeightSemibold color:Color(0xF0F3F8,1) alignment:NSTextAlignmentLeft monospaced:YES];
+    [self drawText:(available ? countdown : @"暂不可用") rect:NSMakeRect(124,y,112,17) size:11 weight:NSFontWeightRegular color:Color(0xA8B0C0,1) alignment:NSTextAlignmentRight monospaced:NO];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -490,13 +567,15 @@ static CGFloat RectArea(NSRect rect) {
     [Color(0x343948,.9) setStroke]; card.lineWidth = 1; [card stroke];
     [self drawText:@"CODEX 额度" rect:NSMakeRect(16,80,120,18) size:13 weight:NSFontWeightSemibold color:Color(0xF5F7FB,1) alignment:NSTextAlignmentLeft monospaced:NO];
     NSRect pill = NSMakeRect(177,80,59,18);
-    [Color(0x2A3040,1) setFill]; [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:9 yRadius:9] fill];
-    [self drawText:(_snapshot.demo ? @"演示数据" : @"实际额度") rect:NSMakeRect(177,82,59,13) size:9 weight:NSFontWeightMedium color:Color(0xAEB8FF,1) alignment:NSTextAlignmentCenter monospaced:NO];
-    [self drawRow:@"5 小时" percent:_snapshot.fivePercent countdown:[self countdownTo:_snapshot.fiveReset weekly:NO] y:55];
-    [self drawRow:@"每周" percent:_snapshot.weeklyPercent countdown:[self countdownTo:_snapshot.weeklyReset weekly:YES] y:32];
+    NSColor *pillColor = _statusIsError ? Color(0x512933,1) : Color(0x2A3040,1);
+    [pillColor setFill]; [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:9 yRadius:9] fill];
+    NSString *pillText = _snapshot.demo ? @"演示数据" : (_statusIsError ? @"连接失败" : (_codexConnected ? @"实际额度" : @"连接中"));
+    [self drawText:pillText rect:NSMakeRect(177,82,59,13) size:9 weight:NSFontWeightMedium color:_statusIsError ? Color(0xFF8796,1) : Color(0xAEB8FF,1) alignment:NSTextAlignmentCenter monospaced:NO];
+    [self drawRow:@"5 小时" available:_snapshot.fiveAvailable percent:_snapshot.fivePercent countdown:[self countdownTo:_snapshot.fiveReset weekly:NO] y:55];
+    [self drawRow:@"每周" available:_snapshot.weeklyAvailable percent:_snapshot.weeklyPercent countdown:[self countdownTo:_snapshot.weeklyReset weekly:YES] y:32];
     NSDateFormatter *formatter = [NSDateFormatter new]; formatter.dateFormat = @"HH:mm";
     NSString *update = [NSString stringWithFormat:@"%@ · 更新 %@", _sourceText ?: @"演示数据", [formatter stringFromDate:_refreshedAt ?: NSDate.date]];
-    [self drawText:update rect:NSMakeRect(30,8,self.bounds.size.width-60,14) size:9.5 weight:NSFontWeightRegular color:Color(0x7F8798,1) alignment:NSTextAlignmentCenter monospaced:NO];
+    [self drawText:update rect:NSMakeRect(14,8,self.bounds.size.width-28,14) size:9.5 weight:NSFontWeightRegular color:_statusIsError ? Color(0xFF667A,1) : Color(0x7F8798,1) alignment:NSTextAlignmentCenter monospaced:NO];
 }
 @end
 
@@ -712,7 +791,7 @@ typedef NS_ENUM(NSInteger, ExpansionState) {
 
 @interface AppDelegate : NSObject <NSApplicationDelegate> @end
 @implementation AppDelegate {
-    DemoQuotaStore *_store; CodexAppServerClient *_codexClient; QuotaSnapshot *_realSnapshot;
+    DemoQuotaStore *_store; CodexAppServerClient *_codexClient; QuotaSnapshot *_realSnapshot; QuotaSnapshot *_emptyRealSnapshot;
     BallPanel *_ballPanel; DetailPanel *_detailPanel;
     BallView *_ballView; DetailView *_detailView; HoverController *_hover; NSTimer *_refreshTimer;
     BOOL _useRealData; BOOL _codexConnected; NSString *_codexStatus;
@@ -722,6 +801,7 @@ typedef NS_ENUM(NSInteger, ExpansionState) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     _store=[DemoQuotaStore new]; _codexClient=[CodexAppServerClient new];
+    _emptyRealSnapshot=[QuotaSnapshot new]; _emptyRealSnapshot.demo=NO; _emptyRealSnapshot.updatedAt=NSDate.date;
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
     _useRealData=[defaults objectForKey:@"data.useReal"] ? [defaults boolForKey:@"data.useReal"] : YES;
     _menuBarMode=[defaults boolForKey:@"ui.menuBarMode"];
@@ -781,14 +861,18 @@ typedef NS_ENUM(NSInteger, ExpansionState) {
     };
 }
 - (void)refreshDisplay {
-    QuotaSnapshot *snapshot=(_useRealData && _realSnapshot) ? _realSnapshot : _store.snapshot;
+    QuotaSnapshot *snapshot=_useRealData ? (_realSnapshot ?: _emptyRealSnapshot) : _store.snapshot;
+    BOOL statusIsError=[_codexStatus containsString:@"未找到"] || [_codexStatus containsString:@"失败"] ||
+                       [_codexStatus containsString:@"断开"] || [_codexStatus containsString:@"不可用"];
     _ballView.snapshot=snapshot; _ballView.useRealData=_useRealData; _ballView.codexConnected=_codexConnected;
     _detailView.snapshot=snapshot; _detailView.refreshedAt=snapshot.updatedAt ?: NSDate.date;
+    _detailView.useRealData=_useRealData; _detailView.codexConnected=_codexConnected; _detailView.statusIsError=_useRealData && statusIsError;
     if (!_useRealData) _detailView.sourceText=@"演示数据";
-    else if (_realSnapshot) _detailView.sourceText=_codexConnected ? @"Codex 实际额度" : @"Codex 缓存";
-    else if ([_codexStatus containsString:@"未找到"]) _detailView.sourceText=@"演示回退 · 未找到 Codex";
-    else if ([_codexStatus containsString:@"不可用"] || [_codexStatus containsString:@"失败"]) _detailView.sourceText=@"演示回退 · Codex 不可用";
-    else _detailView.sourceText=@"演示回退 · Codex 连接中";
+    else if (statusIsError) _detailView.sourceText=_realSnapshot ? [NSString stringWithFormat:@"%@ · 显示缓存",_codexStatus] : _codexStatus;
+    else if (_realSnapshot && !_realSnapshot.fiveAvailable) _detailView.sourceText=@"Codex 实际额度 · 当前仅每周";
+    else if (_realSnapshot && !_realSnapshot.weeklyAvailable) _detailView.sourceText=@"Codex 实际额度 · 每周未返回";
+    else if (_realSnapshot) _detailView.sourceText=@"Codex 实际额度";
+    else _detailView.sourceText=_codexStatus ?: @"Codex 连接中";
     [self updateStatusItemWithSnapshot:snapshot];
 }
 - (void)scheduleTenSecondRefresh {
@@ -820,7 +904,7 @@ typedef NS_ENUM(NSInteger, ExpansionState) {
         [button sendActionOn:NSEventMaskLeftMouseUp|NSEventMaskRightMouseUp];
         button.toolTip=@"Codex 额度悬浮球";
     }
-    QuotaSnapshot *snapshot=(_useRealData && _realSnapshot) ? _realSnapshot : _store.snapshot;
+    QuotaSnapshot *snapshot=_useRealData ? (_realSnapshot ?: _emptyRealSnapshot) : _store.snapshot;
     [self updateStatusItemWithSnapshot:snapshot];
 }
 - (void)restoreFloatingBall:(id)sender {
@@ -845,8 +929,18 @@ typedef NS_ENUM(NSInteger, ExpansionState) {
 - (void)quitFromStatusItem:(id)sender { [NSApp terminate:nil]; }
 - (void)updateStatusItemWithSnapshot:(QuotaSnapshot *)snapshot {
     if(!_statusItem.button)return;
-    _statusItem.button.title=[NSString stringWithFormat:@"5H %ld%%",(long)snapshot.fivePercent];
-    _statusItem.button.accessibilityLabel=[NSString stringWithFormat:@"Codex 5 小时剩余额度 %ld%%",(long)snapshot.fivePercent];
+    if(snapshot.fiveAvailable){
+        NSString *value=[NSString stringWithFormat:@"%ld%%",(long)snapshot.fivePercent];
+        _statusItem.button.title=[NSString stringWithFormat:@"5H %@",value];
+        _statusItem.button.accessibilityLabel=[NSString stringWithFormat:@"Codex 5 小时剩余额度 %@",value];
+    } else if(snapshot.weeklyAvailable){
+        NSString *value=[NSString stringWithFormat:@"%ld%%",(long)snapshot.weeklyPercent];
+        _statusItem.button.title=[NSString stringWithFormat:@"%@ 7d",value];
+        _statusItem.button.accessibilityLabel=[NSString stringWithFormat:@"Codex 每周剩余额度 %@",value];
+    } else {
+        _statusItem.button.title=@"额度 --";
+        _statusItem.button.accessibilityLabel=@"Codex 额度暂不可用";
+    }
 }
 - (void)saveOrigin { NSPoint o=_ballPanel.frame.origin; [NSUserDefaults.standardUserDefaults setDouble:o.x forKey:@"ball.origin.x"]; [NSUserDefaults.standardUserDefaults setDouble:o.y forKey:@"ball.origin.y"]; }
 - (void)showEditor {
